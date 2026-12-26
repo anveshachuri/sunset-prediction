@@ -1,0 +1,2 @@
+comparison,auc_gain,ci_low,ci_high
+random_forest minus random_forest_weather,0.052473308778963945,0.030206864047915356,0.07620957736493483

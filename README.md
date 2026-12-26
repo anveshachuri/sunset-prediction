@@ -7,11 +7,13 @@ models to pick out the good sunset days, testing them only on days that come
 after the training period.
 
 **Headline result:** on April and May 2016 days the models never saw, a random
-forest separates good sunsets from the rest with a **ROC AUC of 0.79** (95
-percent bootstrap interval 0.75 to 0.83). A one-feature humidity baseline gets
-0.65. Among the 10 percent of test days that the random forest ranks highest,
-**43 percent** were good sunsets, against a base rate of 16 percent. Low cloud,
-especially low cloud about 125 km west of the city, matters most.
+forest using the weather at sunset plus **yesterday's sunset score** separates
+good sunsets from the rest with a **ROC AUC of 0.845** (95 percent bootstrap
+interval 0.81 to 0.88). With weather alone it gets 0.79, and a one-feature
+humidity baseline gets 0.65. Among the 10 percent of test days that the full
+model ranks highest, **53 percent** were good sunsets, against a base rate of
+16 percent. Yesterday's sunset is the strongest single feature. Among the
+weather features, low cloud about 125 km west of the city matters most.
 
 ![ROC curves](results/roc_curves.png)
 
@@ -89,9 +91,13 @@ Pipeline (each step is one script in `src/`):
    - `pressure_change_24h`: pressure now minus 24 hours earlier (a passing front).
    - `precipitation_3h`: rain in the 3 hours up to sunset.
 
-   It also adds daily PM2.5 (mean of EPA monitors within 50 km) and the airport
-   visibility report closest to sunset.
-3. `train.py` fits five models with a **time based split**: train on November
+   It also adds daily PM2.5 (mean of EPA monitors within 50 km), the airport
+   visibility report closest to sunset, and `yesterday_score`: the same city's
+   sunset score on the previous calendar day. Yesterday's sunset is over
+   before today's, so this uses only the past. It is joined on the date
+   rather than taken from the previous row, because the label file has gaps;
+   91 days whose yesterday is missing get an empty value.
+3. `train.py` fits seven models with a **time based split**: train on November
    2015 to March 2016 (1,220 rows), test on April and May 2016 (571 rows). Rows
    are never shuffled across time.
 4. `evaluate.py` scores the models, computes bootstrap intervals and
@@ -103,8 +109,10 @@ Models, simplest first:
 |---|---|
 | `constant` | Always predicts the base rate. Any useful model must beat it. |
 | `humidity_logistic` | Logistic regression on humidity alone, the best single predictor in Pierson's paper. |
-| `logistic_all` | Logistic regression on all 16 features (a linear model). |
-| `random_forest` | 300 trees, at least 10 rows per leaf. Can learn "low cloud bad, high cloud good" interactions. |
+| `yesterday_logistic` | Logistic regression on yesterday's score alone: "today will be like yesterday". |
+| `logistic_all` | Logistic regression on all 17 features (a linear model). |
+| `random_forest_weather` | The random forest below, without yesterday's score (16 weather and air features). |
+| `random_forest` | 300 trees, at least 10 rows per leaf, all 17 features. Can learn "low cloud bad, high cloud good" interactions. |
 | `gradient_boosting` | scikit-learn's histogram gradient boosting, depth 3, learning rate 0.05, 200 rounds. |
 
 The model settings are fixed by hand rather than tuned, so the test period is
@@ -120,9 +128,11 @@ Test period: 3 April to 31 May 2016, 571 city days, 89 of them good sunsets.
 |---|---|---|---|---|---|---|---|
 | Constant | 0.500 | | 0.156 | 0.132 | | 0.156 | 0.500 |
 | Logistic, humidity only | 0.652 | 0.595 to 0.710 | 0.236 | 0.128 | 0.373 | 0.254 | 0.649 |
-| Logistic, all features | 0.764 | 0.711 to 0.813 | 0.323 | 0.120 | 0.518 | 0.362 | 0.783 |
-| **Random forest** | **0.792** | 0.749 to 0.834 | **0.385** | **0.113** | 0.541 | **0.431** | 0.788 |
-| Gradient boosting | 0.768 | 0.725 to 0.811 | 0.318 | 0.122 | **0.553** | 0.345 | **0.793** |
+| Logistic, yesterday only | 0.761 | 0.700 to 0.814 | 0.378 | 0.122 | 0.478 | 0.448 | 0.666 |
+| Logistic, all features | 0.808 | 0.758 to 0.854 | 0.394 | 0.111 | 0.580 | 0.466 | 0.799 |
+| Random forest, weather only | 0.792 | 0.749 to 0.834 | 0.385 | 0.113 | 0.541 | 0.431 | 0.788 |
+| **Random forest** | **0.845** | 0.808 to 0.881 | **0.475** | **0.104** | 0.596 | **0.534** | **0.808** |
+| Gradient boosting | 0.813 | 0.775 to 0.852 | 0.408 | 0.112 | **0.604** | 0.448 | 0.803 |
 
 How to read this:
 
@@ -131,27 +141,48 @@ How to read this:
 - **Average precision** summarises the precision and recall trade-off. The
   base rate (0.156) is the "guessing" level.
 - **Brier score** is the mean squared error of the predicted probabilities (lower is better).
-- All three weather models clearly beat both baselines. The differences
-  *between* the three weather models are smaller than their confidence
-  intervals, so they should be treated as roughly equal. In the walk-forward
-  check, all three average 0.78 to 0.79.
+- All multi-feature models clearly beat the baselines. The random forest is
+  best on the test period, but in the walk-forward check the three
+  full models average 0.80 to 0.81, so treat them as roughly equal.
+
+### What yesterday's sunset adds
+
+Comparing the same random forest with and without `yesterday_score` on the
+same test days (a paired bootstrap, `results/yesterday_gain.csv`), the AUC
+rises by **+0.052, with a 95 percent interval of +0.030 to +0.076**. So the gain
+is real on this test period. Three cautions:
+
+- **It is much smaller earlier in the season.** In the walk-forward check, the
+  forest gains little in January to March (for example 0.821 to 0.823
+  in January) but gains in April (0.782 to 0.818) and May (0.822 to 0.870).
+  Alone, yesterday's score averages only 0.67 AUC across months, compared with
+  0.76 on April and May. Spring sunsets seem to persist from day to day more
+  than winter ones, or Instagram posting habits changed in spring.
+- **It may partly measure the label, not the sky.** Anything that lifts posts
+  for several days in a row (a holiday week, a trending hashtag) also makes
+  yesterday predict today. Pierson found that the persistence is mostly a
+  one-day effect, which fits weather better than slow social trends, but this
+  project cannot rule the second out.
+- **In practice you need yesterday's score.** A real tool would have to
+  measure last night's sunset (for example from today's social media or a
+  webcam) before it could use this feature.
 
 ### What the model relies on
 
 ![Permutation importance](results/permutation_importance.png)
 
 Permutation importance shuffles one feature at a time on the test period and
-measures how much the AUC drops. The top features are **low cloud west of the
-city**, **low cloud overhead**, the **24 hour pressure change**, mid cloud to the
-west and **high cloud overhead**. This matches the physical picture: a clear
-western horizon plus high cloud to catch the light. Visibility adds nothing,
-mostly because airport reports cap visibility at 10 miles, which is the value
-on most days. PM2.5 shows a small importance, but retraining the random forest
-without PM2.5 and visibility gives a test AUC of 0.797 (versus 0.792), so on
-this data they do not really help. Removing the three west-of-city cloud
-features lowers the AUC to 0.769. That fits the "clear western horizon" idea, though
-a gap this size is within the noise of a 571 row test set. (Both numbers come
-from one-off checks described in the walkthrough.)
+measures how much the AUC drops. **Yesterday's score** comes first. Then come
+**low cloud west of the city**, **high cloud overhead**, low cloud overhead and
+mid cloud to the west. This matches the physical picture: a clear western
+horizon plus high cloud to catch the light. Visibility adds nothing, mostly
+because airport reports cap visibility at 10 miles, which is the value on most
+days. PM2.5 shows a small importance, but retraining the random forest without
+PM2.5 and visibility gives a test AUC of 0.841 (versus 0.845), so on this data
+they do not really help. Removing the three west-of-city cloud features lowers
+the AUC to 0.825. That fits the "clear western horizon" idea, though a gap this
+size is within the noise of a 571 row test set. (Both numbers come from
+one-off checks described in the walkthrough.)
 
 ![Good sunset rate by cloud layer](results/cloud_layers.png)
 
@@ -173,7 +204,8 @@ percent with 30 to 90 percent high cloud.
 - **Label definition uses the full period.** Pierson fitted the weekday and
   sunset time correction, and chose the top 15 percent cut-off, using all 7
   months. This leaks a little information about the test period into the
-  label's *definition* (not into the features). The effect should be small.
+  label's *definition*. The effect should be small. The same applies to
+  `yesterday_score`, which is built from that score.
 - **Hindsight weather, not forecasts.** The features are ERA5 reanalysis values
   at sunset (about 25 km grid). A real forecasting tool would use weather
   forecasts made hours earlier, which have errors, so these scores are an

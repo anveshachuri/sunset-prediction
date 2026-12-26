@@ -110,7 +110,7 @@ Key parameters and what changing them does:
 | `EPA_RADIUS_KM` | 50 | Bigger: more monitors, smoother but less local PM2.5. Smaller: some cities may get no monitor and missing values. |
 | `VIS_MAX_GAP_MIN` | 90 | How far from sunset an airport report may be. Smaller gives more missing values. |
 | `SPLIT_DATE` | 2016-04-01 | Earlier: less training data, more test data. See section 7. |
-| `FEATURES` | 16 columns | Remove a group to measure what it adds (section 7). |
+| `FEATURES` | 17 columns | Remove a group to measure what it adds (section 7). `WEATHER_FEATURES` is the same list without `yesterday_score`. |
 | `N_JOBS` | 2 | CPU cores used by the random forest. Keep it low on a laptop. |
 
 ---
@@ -186,7 +186,21 @@ before *or* after it, and leaves it missing if none is within 90 minutes.
 
 **`main()`** joins everything to the labels with **left joins** on `(city,
 date)`. A left join keeps every labelled day even if some feature is missing,
-and prints missing counts so you can see it. Here only 4 PM2.5 values are missing.
+and prints missing counts so you can see it. Here 4 PM2.5 values and 91
+`yesterday_score` values are missing.
+
+**`yesterday_features()`** adds yesterday's sunset score for the same city.
+It copies the label table, moves every date forward by one day, and joins it
+back on `(city, date)`. So the row for 15 May receives the score of 14 May.
+Why not `df.groupby("city")["sunset_score"].shift(1)`? `shift` takes the
+previous *row*, and the label file has gaps (for example 22 March to 2 April).
+After a gap, `shift` would silently hand 3 April the score from 21 March. The
+date join instead leaves it empty, which is honest. Missing values are then
+filled by the imputer (or handled by gradient boosting itself).
+
+Is this leakage? No. Yesterday's sunset is over before today's, so the value
+is known in advance. Leakage would be using *today's* score, or anything
+measured after today's sunset.
 
 ```powershell
 python -m src.build_dataset
@@ -208,9 +222,11 @@ is_train = df["date"] < pd.Timestamp(config.SPLIT_DATE)
 All days before 1 April 2016 train, all later days test. Why not a random
 split? Weather is autocorrelated: today looks like yesterday. With a random
 split, the model sees 14 May in training and is tested on 15 May, which is
-almost the same day. That inflates the score and does not reflect real use,
-where you only ever know the past. (Section 7 shows the inflation: random split
-AUC 0.81 versus 0.79.)
+almost the same day. That can inflate the score, and it does not reflect real
+use, where you only ever know the past. (Section 7 shows this with the weather-only forest: random split
+AUC 0.81 versus 0.79 with the time split. With yesterday's score included, both splits give 0.84, so
+the size of the inflation depends on the features. The time split is the
+honest choice either way.)
 
 Note the label file has a gap from 22 March to 2 April, so the real train end
 is 21 March and the test start is 3 April.
@@ -233,15 +249,21 @@ Models:
    0.15). It sets the floor: AUC 0.5.
 2. Logistic regression on humidity only: the strongest single feature in
    Pierson's paper. A model that cannot beat this is not worth much.
-3. Logistic regression on everything: linear, so it can say "more low cloud is
+3. Logistic regression on yesterday's score only: a "persistence" baseline,
+   which says today will be like yesterday. Weather forecasters always compare
+   against persistence.
+4. Logistic regression on everything: linear, so it can say "more low cloud is
    worse", but not "high cloud is good only if low cloud is absent".
-4. Random forest: many decision trees on bootstrap samples, averaged.
+5. Random forest, built by the helper `random_forest()` so the same settings
+   are used twice: once on `WEATHER_FEATURES` (without yesterday) and once on
+   all `FEATURES`. The only difference between the two is that one feature,
+   so comparing them measures what yesterday adds.
    - `n_estimators=300`: more trees give more stable results with little risk.
    - `min_samples_leaf=10`: each leaf needs 10 days, which stops trees from
      memorising single days. This matters with only 1,220 training rows.
-   - `max_features="sqrt"`: each split considers about 4 of the 16 features, so the
+   - `max_features="sqrt"`: each split considers about 4 of the 17 features, so the
      trees differ from one another.
-5. Histogram gradient boosting: trees fitted one after another, each fixing the
+6. Histogram gradient boosting: trees fitted one after another, each fixing the
    previous ones' errors.
    - `max_depth=3`: small trees, which capture up to 3-way interactions.
    - `learning_rate=0.05` with `max_iter=200`: small steps, many rounds. If you
@@ -286,7 +308,7 @@ python -m src.train
   non-top-15-percent days sensibly.
 - **Top 10 percent good rate**: of the 10 percent of days the model likes
   most, what share were good? It is the easiest number to explain to a
-  non-specialist (43 percent versus a 16 percent base rate).
+  non-specialist (53 percent versus a 16 percent base rate).
 
 Accuracy is **not** used: predicting "not good" every day already scores 84
 percent, so accuracy says little here.
@@ -296,7 +318,18 @@ percent, so accuracy says little here.
 The test set is drawn again 1,000 times with replacement, and AUC is computed
 each time. The 2.5th and 97.5th percentiles form a 95 percent interval. With
 89 positive test days, the interval is about plus or minus 0.04. This is why
-the README says the three weather models are roughly tied.
+the README calls the three full models roughly tied.
+
+### Comparing two models fairly (`paired_auc_gain()`)
+
+To ask "does yesterday's score help?", do not compare the two models'
+separate intervals: they overlap even when one model is reliably better. Use a
+**paired** bootstrap instead. Each resample scores *both* models on the *same*
+days and records the difference. Day-to-day luck hits both models alike and
+cancels out, so the interval of the difference is much narrower. Here the gain
+is +0.052 (95 percent interval +0.030 to +0.076), saved in
+`results/yesterday_gain.csv`. The interval excludes 0, so the gain is not
+just noise on this test period.
 
 ### Permutation importance (`importance_table()`)
 
@@ -325,26 +358,27 @@ python -m src.evaluate
 ## 7. Experiments to try, with the results already measured
 
 Each of these was run once as a quick check with the random forest (test AUC
-0.792 with all features). Small differences (under about 0.04) are within
-noise.
+0.845 with all 17 features). Unless a paired comparison says otherwise,
+differences under about 0.04 are within noise.
 
 | Change | Test AUC | What it tells you |
 |---|---|---|
-| All 16 features (the default) | 0.792 | reference |
-| Drop the 3 `west_` features | 0.769 | Clouds to the west seem to help, but the gap is small. |
-| Cloud features only (7 columns) | 0.769 | Clouds carry most of the signal. |
-| Drop `pm25` and `visibility_mi` | 0.797 | Neither helps on this data. |
-| `min_samples_leaf=1` | 0.785 | Deeper trees memorise more, with slightly worse results. |
-| `min_samples_leaf=50` | 0.789 | Very smooth trees: about the same. |
-| Random 68/32 split instead of time split | 0.809 | The random split looks better because neighbouring days leak. Don't report it. |
+| All 17 features (the default) | 0.845 | reference |
+| Drop `yesterday_score` (weather only, 16 features) | 0.792 | Yesterday's sunset adds about 0.05 (the paired interval excludes 0). |
+| Drop the 3 `west_` features | 0.825 | Clouds to the west seem to help, but the gap is small. |
+| Cloud features only (7 columns) | 0.769 | Clouds carry most of the weather signal. |
+| Drop `pm25` and `visibility_mi` | 0.841 | Neither helps on this data. |
+| `min_samples_leaf=1` | 0.833 | Deeper trees memorise more, with slightly worse results. |
+| `min_samples_leaf=50` | 0.833 | Very smooth trees: about the same. |
+| Random 68/32 split instead of time split | 0.844 | No gain here. With weather only it gave 0.809 against 0.792, so random splits *can* flatter a model. Don't report them. |
 
 To run one yourself, edit `FEATURES` (or the model settings in `make_models()`),
 then run `python -m src.train` and `python -m src.evaluate` again.
 
 Ideas for extensions:
 
-- **Yesterday's sunset** as a feature (Pierson found it predictive). Build it
-  with `df.groupby("city")[TARGET].shift(1)`, which uses only the past.
+- **More history**: add the score from 2 days ago, or a 3-day average. Pierson
+  found the effect fades quickly, so expect little extra gain.
 - **Forecasts instead of reanalysis**: Open-Meteo has a historical forecast
   API for recent years, which would make this a true forecasting test.
 - **Sunset direction**: compute the sun's azimuth at sunset and place the

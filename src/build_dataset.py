@@ -6,6 +6,7 @@ One row = one city on one day. Columns:
     west of it
   - daily PM2.5 averaged over nearby EPA monitors
   - airport visibility from the report nearest to sunset
+  - yesterday's sunset score for the same city
 
 Output: data/processed/dataset.csv
 Run from the project root:  python -m src.build_dataset
@@ -119,6 +120,21 @@ def visibility_features(city, sunset):
     return merged[["city", "date", "visibility_mi"]]
 
 
+def yesterday_features(labels):
+    """Yesterday's sunset score for the same city.
+
+    We shift the date forward by one day and join on (city, date), rather than
+    using .shift(1) on the rows. The label file has gaps (for example 22 March
+    to 2 April 2016), and .shift(1) would silently use a day from a week
+    earlier. With the join, a day whose yesterday is missing gets NaN.
+    Yesterday's sunset is already over by today's sunset, so this uses only
+    the past.
+    """
+    prev = labels[["city", "date", config.SCORE]].copy()
+    prev["date"] = prev["date"] + pd.Timedelta(days=1)
+    return prev.rename(columns={config.SCORE: "yesterday_score"})
+
+
 def main():
     labels = load_labels()
 
@@ -135,6 +151,7 @@ def main():
           .merge(weather, on=["city", "date"], how="left")
           .merge(pm25, on=["city", "date"], how="left")
           .merge(visibility, on=["city", "date"], how="left")
+          .merge(yesterday_features(labels), on=["city", "date"], how="left")
           .sort_values(["date", "city"])
           .reset_index(drop=True))
 

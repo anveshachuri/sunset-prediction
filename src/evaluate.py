@@ -2,6 +2,7 @@
 
 Outputs in results/:
   metrics.csv / metrics.md       one row per model
+  yesterday_gain.csv             AUC gained by adding yesterday's score
   permutation_importance.csv     which features the best tree model relies on
   roc_curves.png                 ROC curve of each model on the test period
   permutation_importance.png     bar chart of the importance table
@@ -24,16 +25,23 @@ from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_s
 from src import config
 from src.train import load_data, time_split
 
-MODEL_NAMES = ["constant", "humidity_logistic", "logistic_all", "random_forest", "gradient_boosting"]
+MODEL_NAMES = ["constant", "humidity_logistic", "yesterday_logistic", "logistic_all",
+               "random_forest_weather", "random_forest", "gradient_boosting"]
 PRETTY = {
     "constant": "Constant (base rate)",
     "humidity_logistic": "Logistic, humidity only",
+    "yesterday_logistic": "Logistic, yesterday only",
     "logistic_all": "Logistic, all features",
+    "random_forest_weather": "Random forest, weather only",
     "random_forest": "Random forest",
     "gradient_boosting": "Gradient boosting",
 }
-# Plot colours: a fixed, colourblind checked order (blue, orange, aqua, yellow).
-COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600"]
+# Models drawn on the ROC plot. The weather-only forest is left off to keep
+# the plot readable; its numbers are in the metrics table.
+ROC_MODELS = ["humidity_logistic", "yesterday_logistic", "logistic_all",
+              "random_forest", "gradient_boosting"]
+# Plot colours: a fixed, colourblind checked order (blue, orange, aqua, yellow, magenta).
+COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"]
 INK, INK_2, GRID = "#191919", "#666666", "#e6e6e6"
 
 
@@ -48,6 +56,25 @@ def bootstrap_auc_ci(y, p, n_boot=1000, seed=config.RANDOM_STATE):
             continue
         aucs.append(roc_auc_score(y[idx], p[idx]))
     return np.percentile(aucs, [2.5, 97.5])
+
+
+def paired_auc_gain(y, p_with, p_without, n_boot=1000, seed=config.RANDOM_STATE):
+    """AUC of one model minus another, with a 95 percent bootstrap interval.
+
+    Both models are scored on the SAME resampled days each time ("paired"),
+    which gives a much tighter interval for the difference than comparing
+    the two separate intervals.
+    """
+    rng = np.random.default_rng(seed)
+    y, p_with, p_without = map(np.asarray, (y, p_with, p_without))
+    gains = []
+    for _ in range(n_boot):
+        idx = rng.integers(0, len(y), len(y))
+        if y[idx].min() == y[idx].max():
+            continue
+        gains.append(roc_auc_score(y[idx], p_with[idx]) - roc_auc_score(y[idx], p_without[idx]))
+    lo, hi = np.percentile(gains, [2.5, 97.5])
+    return roc_auc_score(y, p_with) - roc_auc_score(y, p_without), lo, hi
 
 
 def top_decile_rate(y, p):
@@ -97,7 +124,7 @@ def plot_roc(preds, metrics, path):
     fig, ax = plt.subplots(figsize=(6, 5.5))
     y = preds[config.TARGET]
     ax.plot([0, 1], [0, 1], linestyle="--", color="#999999", linewidth=1.2, label="Chance (AUC 0.50)")
-    for color, name in zip(COLORS, MODEL_NAMES[1:]):
+    for color, name in zip(COLORS, ROC_MODELS):
         fpr, tpr, _ = roc_curve(y, preds[f"p_{name}"])
         auc = metrics.set_index("model").loc[name, "test_auc"]
         ax.plot(fpr, tpr, color=color, linewidth=2, label=f"{PRETTY[name]} (AUC {auc:.2f})")
@@ -169,6 +196,14 @@ def main():
     metrics.to_csv(config.RESULTS_DIR / "metrics.csv", index=False)
     (config.RESULTS_DIR / "metrics.md").write_text(markdown_table(metrics.round(3)))
     print(metrics.round(3).to_string(index=False))
+
+    # What does yesterday's score add? Same random forest, with and without it.
+    gain, lo, hi = paired_auc_gain(preds[config.TARGET], preds["p_random_forest"],
+                                   preds["p_random_forest_weather"])
+    pd.DataFrame([{"comparison": "random_forest minus random_forest_weather",
+                   "auc_gain": gain, "ci_low": lo, "ci_high": hi}]).to_csv(
+        config.RESULTS_DIR / "yesterday_gain.csv", index=False)
+    print(f"\nAUC gain from yesterday's score: {gain:+.3f} (95% CI {lo:+.3f} to {hi:+.3f})")
 
     # Explain the better of the two tree models on the test period.
     trees = metrics[metrics["model"].isin(["random_forest", "gradient_boosting"])]

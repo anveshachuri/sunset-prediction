@@ -3,8 +3,10 @@
 Models, from simplest to most flexible:
   constant            always predicts the training base rate (about 15 percent)
   humidity_logistic   logistic regression on humidity alone (Pierson's baseline)
+  yesterday_logistic  logistic regression on yesterday's sunset score alone
   logistic_all        logistic regression on all features
-  random_forest       random forest on all features
+  random_forest_weather  random forest on the weather features only
+  random_forest       random forest on all features (weather plus yesterday)
   gradient_boosting   histogram gradient boosting on all features
 
 Outputs:
@@ -28,28 +30,35 @@ from sklearn.preprocessing import StandardScaler
 from src import config
 
 
+def one_feature_logistic():
+    return make_pipeline(SimpleImputer(strategy="median"), StandardScaler(), LogisticRegression())
+
+
+def random_forest():
+    return make_pipeline(
+        SimpleImputer(strategy="median"),
+        RandomForestClassifier(n_estimators=300, min_samples_leaf=10, max_features="sqrt",
+                               n_jobs=config.N_JOBS, random_state=config.RANDOM_STATE),
+    )
+
+
 def make_models():
     """Return {name: (unfitted model, list of feature columns)}."""
     rs = config.RANDOM_STATE
     return {
         "constant": (DummyClassifier(strategy="prior"), config.FEATURES),
-        "humidity_logistic": (
-            make_pipeline(SimpleImputer(strategy="median"), StandardScaler(), LogisticRegression()),
-            [config.BASELINE_FEATURE],
-        ),
+        "humidity_logistic": (one_feature_logistic(), [config.BASELINE_FEATURE]),
+        # How far does "today will be like yesterday" get on its own?
+        "yesterday_logistic": (one_feature_logistic(), ["yesterday_score"]),
         "logistic_all": (
             make_pipeline(SimpleImputer(strategy="median"), StandardScaler(),
                           LogisticRegression(max_iter=1000)),
             config.FEATURES,
         ),
-        "random_forest": (
-            make_pipeline(
-                SimpleImputer(strategy="median"),
-                RandomForestClassifier(n_estimators=300, min_samples_leaf=10, max_features="sqrt",
-                                       n_jobs=config.N_JOBS, random_state=rs),
-            ),
-            config.FEATURES,
-        ),
+        # Same forest twice: without and with yesterday's score, so the
+        # difference shows what that one feature adds on top of the weather.
+        "random_forest_weather": (random_forest(), config.WEATHER_FEATURES),
+        "random_forest": (random_forest(), config.FEATURES),
         "gradient_boosting": (
             # Handles missing values on its own, so no imputer is needed.
             HistGradientBoostingClassifier(max_depth=3, learning_rate=0.05, max_iter=200,

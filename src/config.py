@@ -88,7 +88,12 @@ FEATURES = [
     "relative_humidity_2m", "dew_point_2m", "temperature_2m",
     "surface_pressure", "pressure_change_24h", "wind_speed_10m",
     "precipitation_3h", "visibility_mi", "pm25",
+    # Yesterday's sunset score in the same city. Not weather, but known
+    # before today's sunset, and Pierson (2016) found it predictive.
+    "yesterday_score",
 ]
+# The same list without yesterday's score, to measure what that feature adds.
+WEATHER_FEATURES = [f for f in FEATURES if f != "yesterday_score"]
 # The simple baseline uses one feature, as in Pierson (2016).
 BASELINE_FEATURE = "relative_humidity_2m"
 
